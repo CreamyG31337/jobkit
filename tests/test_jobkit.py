@@ -81,7 +81,7 @@ def test_batch_job_to_jxl_invokes_runner_on_overwrite(tmp_path):
     dll = tmp_path / "gsconv2610.dll"
     dll.write_bytes(b"")
 
-    def fake_run(pairs, *, dll_path, geodata_dir, timeout=120):
+    def fake_run(pairs, *, dll_path, geodata_dir, dll_map=None, timeout=120):
         out = {}
         for j, x in pairs:
             x.write_text("<JOBFile><FieldBook/></JOBFile>", encoding="utf-8")

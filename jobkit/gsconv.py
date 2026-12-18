@@ -72,32 +72,64 @@ public static class GsConvBridge {
     }
     private static void OnProgress(uint p, uint t, IntPtr d) {}
 
-    [DllImport("__DLL__", CallingConvention = CallingConvention.StdCall)]
-    public static extern short converter_ThisVersion();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibrary(string lpFileName);
 
-    [DllImport("__DLL__", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
-    public static extern short converter_InspectFileW(
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate short ThisVersionFn();
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    private delegate short InspectFileWFn(
         string InFilename, ref FunctionInfo infoA, StringBuilder Display);
 
-    [DllImport("__DLL__", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Unicode)]
-    public static extern short converter_TranslatePlusW(
+    [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+    private delegate short TranslatePlusWFn(
         [MarshalAs(UnmanagedType.LPWStr)] string InFilename,
         ref FunctionInfoPlus infoIP,
         [MarshalAs(UnmanagedType.LPWStr)] string OutFilename,
         ref FunctionInfoPlus infoOP,
         IntPtr Fcancel, IntPtr Ferror, IntPtr Fprogress, IntPtr Reserved);
 
-    public static string Convert(string jobPath, string jxlPath, string geodataDir) {
+    private static T GetFn<T>(IntPtr mod, string name) where T : class {
+        IntPtr p = GetProcAddress(mod, name);
+        if (p == IntPtr.Zero) throw new Exception("Missing export " + name);
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(p, typeof(T));
+    }
+
+    public static string Convert(string jobPath, string jxlPath, string geodataDir, string defaultDll, string dllMapJson) {
         LastError = "";
+        IntPtr inspMod = LoadLibrary(defaultDll);
+        if (inspMod == IntPtr.Zero) throw new Exception("Failed to load " + defaultDll);
+        var inspectFn = GetFn<InspectFileWFn>(inspMod, "converter_InspectFileW");
+
         var info = new FunctionInfo();
         info.InfoSize = (short)Marshal.SizeOf(typeof(FunctionInfo));
         var sb = new StringBuilder(4096);
-        short irc = converter_InspectFileW(jobPath, ref info, sb);
+        short irc = inspectFn(jobPath, ref info, sb);
         if (irc == 0) {
             throw new Exception("converter_InspectFileW failed for: " + jobPath);
         }
 
-        short ver = converter_ThisVersion();
+        string chosenDll = defaultDll;
+        string verKey = "\"" + info.Version.ToString() + "\":\"";
+        int idx = dllMapJson.IndexOf(verKey, StringComparison.Ordinal);
+        if (idx >= 0) {
+            int start = idx + verKey.Length;
+            int end = dllMapJson.IndexOf("\"", start, StringComparison.Ordinal);
+            if (end > start) {
+                chosenDll = dllMapJson.Substring(start, end - start).Replace("\\\\", "\\");
+            }
+        }
+
+        IntPtr convMod = (chosenDll == defaultDll) ? inspMod : LoadLibrary(chosenDll);
+        if (convMod == IntPtr.Zero) throw new Exception("Failed to load " + chosenDll);
+        var verFn = GetFn<ThisVersionFn>(convMod, "converter_ThisVersion");
+        var transFn = GetFn<TranslatePlusWFn>(convMod, "converter_TranslatePlusW");
+
+        short ver = verFn();
         var inInfo = new FunctionInfoPlus {
             InfoSize = (short)Marshal.SizeOf(typeof(FunctionInfoPlus)),
             FileType = info.FileType,
@@ -120,7 +152,7 @@ public static class GsConvBridge {
         CancelDelegate c = OnCancel;
         ErrorDelegate e = OnError;
         ProgressDelegate p = OnProgress;
-        short trc = converter_TranslatePlusW(
+        short trc = transFn(
             jobPath, ref inInfo, jxlPath, ref outInfo,
             Marshal.GetFunctionPointerForDelegate(c),
             Marshal.GetFunctionPointerForDelegate(e),
@@ -136,6 +168,21 @@ public static class GsConvBridge {
 """
 
 
+def find_gsconv_map(converter_dir=DEFAULT_CONVERTER_DIR) -> dict[int, Path]:
+    """Return ``{version_int: path}`` for all ``gsconv*.dll`` files in ``converter_dir``."""
+    cdir = Path(converter_dir)
+    if not cdir.is_dir():
+        raise FileNotFoundError(f"Trimble converter folder not found: {cdir}")
+    out: dict[int, Path] = {}
+    for entry in cdir.iterdir():
+        m = _GSCONV_RE.match(entry.name)
+        if m and entry.is_file():
+            out[int(m.group(1))] = entry
+    if not out:
+        raise FileNotFoundError(f"No gsconv*.dll found in {cdir}")
+    return out
+
+
 def find_gsconv(dll_path=None, converter_dir=DEFAULT_CONVERTER_DIR):
     """Return ``(path_to_gsconv_dll, numeric_version)`` for the newest installed DLL."""
     if dll_path is not None:
@@ -145,19 +192,9 @@ def find_gsconv(dll_path=None, converter_dir=DEFAULT_CONVERTER_DIR):
         m = _GSCONV_RE.match(p.name)
         return p, (int(m.group(1)) if m else 0)
 
-    cdir = Path(converter_dir)
-    if not cdir.is_dir():
-        raise FileNotFoundError(f"Trimble converter folder not found: {cdir}")
-    candidates = []
-    for entry in cdir.iterdir():
-        m = _GSCONV_RE.match(entry.name)
-        if m and entry.is_file():
-            candidates.append((int(m.group(1)), entry))
-    if not candidates:
-        raise FileNotFoundError(f"No gsconv*.dll found in {cdir}")
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    ver, best = candidates[0]
-    return best, ver
+    versions = find_gsconv_map(converter_dir=converter_dir)
+    best_ver = max(versions)
+    return versions[best_ver], best_ver
 
 
 def _trailing_slash(path: Path) -> str:
@@ -165,39 +202,45 @@ def _trailing_slash(path: Path) -> str:
     return s if s.endswith("\\") else s + "\\"
 
 
-def _run_gsconv_batch(pairs, *, dll_path: Path, geodata_dir: Path, timeout: int = 120):
+def _run_gsconv_batch(
+    pairs, *, dll_path: Path, geodata_dir: Path, dll_map: dict[int, Path] | None = None, timeout: int = 120
+):
     """Invoke 32-bit PowerShell once to convert a list of ``(job_path, jxl_path)`` pairs."""
     ps32 = DEFAULT_POWERSHELL32
     if not ps32.is_file():
         raise FileNotFoundError(f"32-bit PowerShell not found: {ps32}")
 
     cs_src = (
-        _CSHARP_BRIDGE.replace("__DLL__", dll_path.name)
-        .replace("__JXL_TYPE__", str(_CONVERTER_JOBXML_FILE))
+        _CSHARP_BRIDGE.replace("__JXL_TYPE__", str(_CONVERTER_JOBXML_FILE))
         .replace("__PC_FORMAT__", str(_CONVERTER_PC_FORMAT))
     )
     geo = _trailing_slash(geodata_dir)
+    map_json = json.dumps({str(k): str(v) for k, v in (dll_map or {}).items()}, separators=(",", ":"))
 
     with tempfile.TemporaryDirectory(prefix="jobkit_job2jxl_") as tmp:
         tmp_dir = Path(tmp)
         manifest_path = tmp_dir / "jobs.json"
+        map_path = tmp_dir / "dll_map.json"
         ps_path = tmp_dir / "convert.ps1"
         manifest_path.write_text(
             json.dumps([{"job": str(j), "jxl": str(x)} for j, x in pairs]),
             encoding="utf-8",
         )
+        map_path.write_text(map_json, encoding="utf-8")
         ps_script = f"""$ErrorActionPreference = 'Stop'
 $env:PATH = {json.dumps(str(dll_path.parent))} + ';' + $env:PATH
 Add-Type -TypeDefinition @'
 {cs_src}
 '@
 $items = Get-Content -Raw -Encoding UTF8 {json.dumps(str(manifest_path))} | ConvertFrom-Json
+$dllMap = Get-Content -Raw -Encoding UTF8 {json.dumps(str(map_path))}
 $geo = {json.dumps(geo)}
+$defDll = {json.dumps(str(dll_path))}
 foreach ($it in $items) {{
     $parent = Split-Path -Parent $it.jxl
     if ($parent -and -not (Test-Path $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
     if (Test-Path $it.jxl) {{ Remove-Item $it.jxl -Force }}
-    $title = [GsConvBridge]::Convert($it.job, $it.jxl, $geo)
+    $title = [GsConvBridge]::Convert($it.job, $it.jxl, $geo, $defDll, $dllMap)
     Write-Output ("OK`t" + $it.job + "`t" + $it.jxl + "`t" + $title)
 }}
 """
@@ -299,8 +342,11 @@ def job_to_jxl(
         return {"job": str(job), "jxl": str(jxl), "title": "", "skipped": True}
 
     dll, _ = find_gsconv(dll_path=dll_path)
+    dll_map = None if dll_path is not None else find_gsconv_map(dll.parent)
     geo = Path(geodata_dir) if geodata_dir else DEFAULT_GEODATA_DIR
-    titles = _run_gsconv_batch([(job, jxl)], dll_path=dll, geodata_dir=geo, timeout=timeout)
+    titles = _run_gsconv_batch(
+        [(job, jxl)], dll_path=dll, geodata_dir=geo, dll_map=dll_map, timeout=timeout
+    )
     if not jxl.is_file():
         raise RuntimeError(f"Expected output JXL was not created: {jxl}")
     return {"job": str(job), "jxl": str(jxl), "title": titles.get(str(job), ""), "skipped": False}
@@ -366,8 +412,11 @@ def batch_job_to_jxl(
 
     if pairs:
         dll, _ = find_gsconv(dll_path=dll_path)
+        dll_map = None if dll_path is not None else find_gsconv_map(dll.parent)
         geo = Path(geodata_dir) if geodata_dir else DEFAULT_GEODATA_DIR
-        titles = _run_gsconv_batch(pairs, dll_path=dll, geodata_dir=geo, timeout=timeout)
+        titles = _run_gsconv_batch(
+            pairs, dll_path=dll, geodata_dir=geo, dll_map=dll_map, timeout=timeout
+        )
         for idx, job, jxl in to_convert:
             if not jxl.is_file():
                 raise RuntimeError(f"Expected output JXL was not created: {jxl}")
