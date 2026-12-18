@@ -2,6 +2,15 @@
 
 Headless Trimble Access `.job` / `.jxl` conversion and Trimble Business Center (TBC) field/report QA tools.
 
+## Requirements
+
+- **`.job` → `.jxl` (`job2jxl`):**
+  - Windows with 32-bit PowerShell (`C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe`).
+  - Version-matched Trimble `gsconv*.dll` files (default: `C:\Program Files (x86)\Common Files\Trimble\Remote Device Manager\Converter\`, override with `--dll`).
+  - Trimble geodetic database files (default: `C:\ProgramData\Trimble\GeoData\`, override with `--geodata`).
+  - *Licensing note:* `gsconv*.dll` ships with Trimble Remote Device Manager / Data Transfer (and TBC / SCS Data Manager) and only imports standard Win32 DLLs—no TBC license or HASP key is required.
+- **`jxl2csv`, `fieldqa`, `audit-tbc`:** pure Python (no `gsconv*.dll` or Trimble install needed; `fieldqa` uses `surfpatch` for DXF/map output).
+
 ## Commands
 
 ```bash
