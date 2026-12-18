@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jobkit"
+version = "0.1.0"
+description = "Headless Trimble Access .job -> .jxl and .jxl -> PNEZD .csv converter"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["jobkit*"]
